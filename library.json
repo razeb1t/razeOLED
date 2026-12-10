@@ -16,5 +16,9 @@
   },
   "frameworks": "*",
   "platforms": "*",
-  "category": "Display"
+  "category": "Display",
+  "build": {
+    "srcDir": ".",
+    "includeDir": "."
+  }
 }
