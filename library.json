@@ -1,16 +1,16 @@
 {
   "name": "razeOLED",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "OLED SSD1306/SH1106 (I2C) для ESP32: русский шрифт, формулы в LaTeX (дроби, корни, Σ, ∫), графика, картинки, видео, бегущая строка. Без Adafruit_GFX.",
   "keywords": "oled, ssd1306, sh1106, i2c, display, esp32, russian, cyrillic, latex, formula, math, bitmap, video, graphics, text",
   "repository": {
     "type": "git",
-    "url": "https://github.com/YOUR_GITHUB/razeOLED.git"
+    "url": "https://github.com/razeb1t/razeOLED.git"
   },
-  "homepage": "https://github.com/YOUR_GITHUB/razeOLED",
+  "homepage": "https://github.com/razeb1t/razeOLED",
   "authors": [
     {
-      "name": "raze",
+      "name": "razebit",
       "maintainer": true
     }
   ],
