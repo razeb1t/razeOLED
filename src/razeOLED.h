@@ -14,7 +14,7 @@
 #include <string.h>
 #include "razeOLED_font.h"
 
-#define RAZEOLED_VERSION "1.0.0"
+#define RAZEOLED_VERSION "1.1.0"
 
 // Цвета (если их уже определила другая библиотека - не переопределяем)
 #ifndef BLACK
@@ -219,6 +219,11 @@ class razeOLED : public Print {
   void setBold(bool on) { _bold = on; }
   void setUnderline(bool on) { _ul = on; }
   void setStrike(bool on) { _st = on; }
+  void setItalic(bool on) { _it = on; }                       // курсив (наклон верхней части букв)
+  // Markdown в printRich: **жирный**, *курсив*, ~~зачёркнутый~~, `код` (белая плашка), # заголовки, - списки, > цитата, ---, [текст](ссылка).
+  // По умолчанию выключен. Формулы $...$ работают как раньше, внутри них markdown не разбирается.
+  void setMarkdown(bool on) { _md = on; }
+  void printMarkdown(const char* s) { const bool o = _md; _md = true; printRich(s); _md = o; }
   void setOverflow(ROOverflow m, uint16_t pageDelayMs = 2000) { _ovf = m; _pageMs = pageDelayMs; }
   int16_t lineHeight() const { return 8 * _sz + _ls; }
 
@@ -300,40 +305,136 @@ class razeOLED : public Print {
   ROBox printMath(const char* f) { return _printMathW(f, false); }
   ROBox printMathCentered(const char* f) { return _printMathW(f, true); }
   // Текст с формулами в $...$ :  printRich("Корни: $x=\\frac{-b\\pm\\sqrt{D}}{2a}$ где $D=b^2-4ac$");
+  // ---- разбор markdown (только когда включён setMarkdown) ----
+  static bool _al(char c) { return isalnum((uint8_t)c) || (uint8_t)c >= 0x80; }
+  // Маркер markdown в позиции p: длина маркера или 0. st - стиль (1 жирный, 2 курсив, 4 зачёркнутый, 8 код); apply=false только проверяет.
+  // esc=true: это "\" перед спецсимволом (следующий символ выводится как есть).
+  int _mdMark(const char* p, const char* e, const char* ls, uint8_t& st, bool& esc, bool apply) const {
+    esc = false;
+    const char c = *p, prev = p > ls ? p[-1] : ' ';
+    if (st & 8) { if (c == '`') { if (apply) st &= ~8; return 1; } return 0; }       // внутри кода всё буквально
+    const char n1 = p + 1 < e ? p[1] : ' ';
+    if (c == '\\') { if (p + 1 < e && strchr("\\`*_~[]()#+-.!>|", n1)) { esc = true; return 1; } return 0; }
+    if (c == '`') { if (!memchr(p + 1, '`', e - (p + 1))) return 0; if (apply) st |= 8; return 1; }
+    if (c != '*' && c != '_' && c != '~') return 0;
+    const bool two = n1 == c;
+    if (c == '~' && !two) return 0;
+    const int n = two ? 2 : 1;
+    const uint8_t bit = c == '~' ? 4 : two ? 1 : 2;
+    const char nx = p + n < e ? p[n] : ' ';
+    if (st & bit) {                                                                    // закрыть
+      if (prev == ' ' || (c == '_' && _al(nx))) return 0;
+    } else {                                                                           // открыть: после маркера не пробел, парный маркер есть дальше
+      if (nx == ' ' || (!two && _al(prev))) return 0;
+      const char* r = p + n; bool found = false;
+      for (; r + n <= e; r++) if (r[0] == c && (n == 1 || r[1] == c)) { found = true; break; }
+      if (!found) return 0;
+    }
+    if (apply) st ^= bit;
+    return n;
+  }
+  // "[текст](ссылка)": p на "[". Возвращает позицию "]" и в to - позицию после ")" (иначе nullptr)
+  static const char* _mdLink(const char* p, const char* e, const char*& to) {
+    const char* r = p + 1;
+    while (r < e && *r != ']' && *r != '[') r++;
+    if (r + 1 >= e || *r != ']' || r[1] != '(') return nullptr;
+    const char* t = r + 2;
+    while (t < e && *t != ')') t++;
+    if (t >= e) return nullptr;
+    to = t + 1;
+    return r;
+  }
+
   // Перенос: между словами, внутри длинных формул (после =, ≈, +, -, ... ) и длинных слов, плюс по \n.
   // Текст любой длины: разбирается окнами, поэтому ответ ИИ на несколько абзацев не обрезается.
   // Чтобы листать, поставь курсор выше экрана: setCursor(0, -смещение); всё, что вне экрана, обрезается.
-  // После вызова getCursorY() = низ текста.
+  // После вызова getCursorY() = низ текста. Со включённым setMarkdown понимает markdown.
   void printRich(const char* s) {
     const int16_t W = _w - _rm;
+    const bool b0 = _bold, i0 = _it, s0 = _st, u0 = _ul; const uint8_t f0 = _fg, g0 = _bg;
+    auto applySty = [&](uint8_t st) {                         // стиль текста: 1 жирный, 2 курсив, 4 зачёркнутый, 8 код, 16 подчёркнутый
+      _bold = b0 || (st & 1); _it = i0 || (st & 2); _st = s0 || (st & 4); _ul = u0 || (st & 16);
+      if (st & 8) { _fg = BLACK; _bg = WHITE; } else { _fg = f0; _bg = g0; }
+    };
+    auto fits = [&](int16_t asc, int16_t desc) -> bool {      // строка целиком помещается на странице?
+      if (_pgBottom > 0 && _cy > 0 && _cy + asc + desc > _pgBottom) { _stopped = true; _stopY = _cy; return false; }
+      if (_cy <= 0 && _cy + asc + desc > 0 && _edgeH == 0) { _edgeTop = _cy; _edgeH = asc + desc + _ls; }
+      return true;
+    };
+    static const char BUL[] = "\xE2\x80\xA2 ", DSH[] = "- ", QUO[] = "| ";
     while (*s) {
       const char* le = s; while (*le && *le != '\n') le++;
       if (le == s) {
-        if (_pgBottom > 0 && _cy > 0 && _cy + 8 * _sz > _pgBottom) { _stopped = true; _stopY = _cy; return; }
-        if (_cy <= 0 && _cy + 8 * _sz > 0 && _edgeH == 0) { _edgeTop = _cy; _edgeH = 8 * _sz + _ls; }
+        if (!fits(7 * _sz, _sz)) return;
         _cx = 0; _cy += 8 * _sz + _ls; _checkOverflow(); s++; continue;
       }
+      uint8_t base = 0; const char* pre = nullptr; const char* q = s; bool hr = false;
+      if (_md) {                                              // блочный markdown: заголовки, списки, цитаты, линия, ```
+        if (le - s >= 3 && !strncmp(s, "```", 3)) { s = *le ? le + 1 : le; continue; }
+        const char* t = s; while (t < le && *t == ' ') t++;
+        if (t < le && (*t == '-' || *t == '*' || *t == '_')) {
+          const char* r = t; int cnt = 0;
+          while (r < le && (*r == *t || *r == ' ')) { if (*r == *t) cnt++; r++; }
+          hr = (r == le && cnt >= 3);
+        }
+        if (!hr) {
+          if (*t == '#') { int n = 0; while (t + n < le && t[n] == '#') n++; if (n <= 6 && t + n < le && t[n] == ' ') { base = 1 | (n == 1 ? 16 : 0); q = t + n + 1; } }
+          else if ((*t == '-' || *t == '*' || *t == '+') && t + 2 < le && t[1] == ' ') { pre = (t - s >= 2) ? DSH : BUL; q = t + 2; }
+          else if (*t == '>' && t + 1 < le && t[1] == ' ') { pre = QUO; q = t + 2; }
+        }
+      }
+      if (hr) {                                               // ---  горизонтальная линия
+        if (!fits(7 * _sz, _sz)) return;
+        if (!_dry) drawFastHLine(0, _cy + 3 * _sz, W, _fg);
+        _cx = 0; _cy += 8 * _sz + _ls; _checkOverflow(); s = *le ? le + 1 : le; continue;
+      }
 
-      struct Seg { const char* b; const char* e; bool math; int16_t w; int16_t asc; int16_t desc; };
+      struct Seg { const char* b; const char* e; bool math; int16_t w; int16_t asc; int16_t desc; uint8_t sty; bool join, hr; };
+      auto isSp = [](const Seg& g) { return !g.math && *g.b == ' '; };
       const int SEGMAX = 80, SEGLIM = SEGMAX - 26;
       Seg segs[SEGMAX];
-      const char* q = s; bool inM = false;
-      while (q < le) {
+      bool inM = false; uint8_t inl = 0; const char *lkFrom = nullptr, *lkTo = nullptr;
+      while (q < le || pre) {
         int nSeg = 0;
+        if (pre) {                                            // маркер списка / цитаты
+          applySty(base);
+          const char* pe = pre + strlen(pre);
+          segs[nSeg++] = {pre, pe, false, _width(pre, pe), (int16_t)(7 * _sz), (int16_t)_sz, base, false, false};
+          pre = nullptr;
+        }
         while (q < le && nSeg < SEGLIM) {                        // разобрать очередное окно сегментов
           const char* e = q; while (e < le && *e != '$') e++;
           if (!inM) {
             const char* p = q;
             while (p < e && nSeg < SEGLIM) {
-              const char* wEnd = p; bool sp = (*p == ' ');
-              while (wEnd < e && ((*wEnd == ' ') == sp)) wEnd++;
-              int16_t ww = _width(p, wEnd);
-              if (sp || ww <= W) { segs[nSeg++] = {p, wEnd, false, ww, (int16_t)(7 * _sz), (int16_t)_sz}; p = wEnd; continue; }
-              const char* a = p;                                  // слово шире экрана: режем на куски по символам
+              bool esc = false;
+              if (_md) {
+                if (lkFrom && p >= lkFrom) { p = lkTo < e ? lkTo : e; lkFrom = nullptr; continue; }   // пропустить "](ссылка)"
+                const int m = _mdMark(p, e, s, inl, esc, true);
+                if (m) { p += m; if (!esc) continue; }
+                else if (*p == '[' && !(inl & 8)) { const char* to; const char* rb = _mdLink(p, e, to); if (rb) { lkFrom = rb; lkTo = to; p++; continue; } }
+                if (p >= e) break;
+              }
+              const uint8_t sty = base | inl;
+              applySty(sty);
+              const bool sp = !esc && *p == ' ';
+              const char* wEnd = p + (esc ? 1 : 0);
+              while (wEnd < e && ((*wEnd == ' ') == sp)) {
+                if (_md && wEnd > p) {
+                  if (lkFrom && wEnd >= lkFrom) break;
+                  bool x; uint8_t tmp = inl; const char* to;
+                  if (_mdMark(wEnd, e, s, tmp, x, false) || (*wEnd == '[' && !(inl & 8) && _mdLink(wEnd, e, to))) break;
+                }
+                wEnd++;
+              }
+              const int16_t ww = _width(p, wEnd);
+              const bool jn = !sp && nSeg > 0 && !isSp(segs[nSeg - 1]);   // слитно с предыдущим куском - между ними не переносим
+              if (sp || ww <= W) { segs[nSeg++] = {p, wEnd, false, ww, (int16_t)(7 * _sz), (int16_t)_sz, sty, jn, false}; p = wEnd; continue; }
+              const char* a = p; bool firstPiece = true;          // слово шире экрана: режем на куски по символам
               while (a < wEnd && nSeg < SEGLIM) {
                 const char* bb = a; int16_t pw = 0;
                 while (bb < wEnd) { const char* nb = bb; uint16_t c = _u8next(nb); int16_t aw = _glyph(c, 0, 0, false); if (pw + aw > W && bb > a) break; pw += aw; bb = nb; }
-                segs[nSeg++] = {a, bb, false, pw, (int16_t)(7 * _sz), (int16_t)_sz}; a = bb;
+                segs[nSeg++] = {a, bb, false, pw, (int16_t)(7 * _sz), (int16_t)_sz, sty, firstPiece ? jn : true, false}; firstPiece = false; a = bb;
               }
               p = a;
               if (a < wEnd) break;                                // окно полно - продолжим со следующего
@@ -342,14 +443,16 @@ class razeOLED : public Print {
             if (p >= e) { q = (e < le) ? e + 1 : e; inM = true; } else break;
           } else {
             const char* ch[26]; int nc = _mSplit(q, e, ch);       // формула -> куски, между которыми можно переносить
+            const bool jn = nSeg > 0 && !isSp(segs[nSeg - 1]);
             for (int k = 0; k < nc && nSeg < SEGMAX; k++) {
               const char* t = ch[k];
               ROBox bx = _mSeq(t, ch[k + 1], false, 0, 0, _sz, false);
-              segs[nSeg++] = {ch[k], ch[k + 1], true, bx.w, bx.asc, bx.desc};
+              segs[nSeg++] = {ch[k], ch[k + 1], true, bx.w, bx.asc, bx.desc, 0, k == 0 && jn, false};
             }
             q = (e < le) ? e + 1 : e; inM = false;
           }
         }
+        applySty(0);
         const bool more = q < le;                                 // за окном есть ещё текст строки
 
         int idx = 0;
@@ -358,26 +461,26 @@ class razeOLED : public Print {
           int16_t lineW = 0, asc = 7 * _sz, desc = _sz;
           while (idx < nSeg) {
             const Seg& g = segs[idx];
-            bool isSp = !g.math && *g.b == ' ';
-            if (!isSp && lineW > 0 && lineW + g.w > W) break;     // не влезает -> на новую строку
+            if (!isSp(g) && lineW > 0 && lineW + g.w > W) break;  // не влезает -> на новую строку
             lineW += g.w;
-            if (g.asc > asc) asc = g.asc;
-            if (g.desc > desc) desc = g.desc;
             idx++;
           }
+          if (idx < nSeg && segs[idx].join) { int g = idx; while (g > start && segs[g].join) g--; if (g > start) idx = g; }   // слово целиком на новую строку
           if (more && idx >= nSeg && start > 0) {                 // последняя строка окна может продолжиться - разберём заново
-            q = segs[start].b; inM = segs[start].math;
+            q = segs[start].b; inM = segs[start].math; inl = segs[start].sty;
             break;
           }
-          if (_pgBottom > 0 && _cy > 0 && _cy + asc + desc > _pgBottom) { _stopped = true; _stopY = _cy; return; }   // не влезает - страница кончилась
-          if (_cy <= 0 && _cy + asc + desc > 0 && _edgeH == 0) { _edgeTop = _cy; _edgeH = asc + desc + _ls; }
+          for (int k = start; k < idx; k++) { if (segs[k].asc > asc) asc = segs[k].asc; if (segs[k].desc > desc) desc = segs[k].desc; }
+          if (!fits(asc, desc)) return;                           // не влезает - страница кончилась
           int16_t baseY = _cy + asc;
           int16_t x = _cx;
           for (int k = start; k < idx; k++) {
-            if (!segs[k].math) {
-              if (x == 0 && *segs[k].b == ' ') continue;
-              const char* t = segs[k].b;
-              while (t < segs[k].e) {
+            const Seg& g = segs[k];
+            if (!g.math) {
+              if (x == 0 && *g.b == ' ') continue;
+              applySty(g.sty);
+              const char* t = g.b;
+              while (t < g.e) {
                 uint16_t c = _u8next(t);
                 int16_t aw = _glyph(c, 0, 0, false);
                 if (_wrap && x > 0 && x + aw > W) break;
@@ -385,11 +488,12 @@ class razeOLED : public Print {
                 x += aw;
               }
             } else {
-              const char* t = segs[k].b;
-              ROBox bx = _mSeq(t, segs[k].e, !_dry, x, baseY, _sz, false);
+              const char* t = g.b;
+              ROBox bx = _mSeq(t, g.e, !_dry, x, baseY, _sz, false);
               x += bx.w;
             }
           }
+          applySty(0);
           _cx = 0;
           _cy += asc + desc + _ls;
           _checkOverflow();
@@ -418,7 +522,7 @@ class razeOLED : public Print {
   TwoWire* _wire = &Wire; uint8_t _addr = 0x3C; int16_t _w = 128, _h = 64; size_t _size = 0; uint8_t* _buf = nullptr;
   bool _sh1106 = false;
   int16_t _cx = 0, _cy = 0; uint8_t _sz = 1, _fg = WHITE, _bg = TRANSPARENT, _ls = 1;
-  bool _wrap = true, _mono = false, _bold = false, _ul = false, _st = false, _mLim = false; uint8_t _rm = 0;
+  bool _wrap = true, _mono = false, _bold = false, _ul = false, _st = false, _mLim = false, _it = false, _md = false; uint8_t _rm = 0;
   int16_t _pgBottom = 0, _stopY = 0, _edgeTop = 0, _edgeH = 0; bool _stopped = false, _dry = false;   // постраничный режим printRich
   ROOverflow _ovf = RO_CLIP; uint16_t _pageMs = 2000; ROAbortFn _abort = nullptr;
   uint32_t _u8c = 0; uint8_t _u8n = 0;
@@ -495,8 +599,10 @@ class razeOLED : public Print {
     for (uint8_t c = lo; c < hi; c++)
       for (uint8_t r = 0; r < 8; r++)
         if (col[c] & (1 << r)) {
-          int16_t px = x + (off + c) * s, py = y + r * s;
-          _px(px, py, s); if (_bold) _px(px + s, py, s);
+          int16_t px = x + (off + c) * s + ((_it && r < 4) ? s : 0), py = y + r * s;
+          _px(px, py, s);
+          // жирный: утолщаем вправо, но не заливаем узкие просветы (иначе ш, ж, м, ы превращаются в пятно)
+          if (_bold && !(c + 1 < w && (col[c + 1] & (1 << r))) && !(c + 2 < w && (col[c + 2] & (1 << r)))) _px(px + s, py, s);
         }
     if (over) { uint8_t sb = _bg; _bg = TRANSPARENT; _glyph(over, x, y, true); _bg = sb; }
     if (_ul) fillRect(x, y + 7 * s, advpx, s, _fg);
